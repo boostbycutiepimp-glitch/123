@@ -1,0 +1,1611 @@
+import os
+import json
+import time
+import threading
+import hashlib
+from datetime import datetime
+from functools import partial
+import re
+
+os.environ['KIVY_IMAGE'] = 'pil'
+
+from kivy.config import Config
+Config.set('graphics', 'multisamples', '0')
+Config.set('kivy', 'keyboard_mode', 'systemanddock')
+
+from kivy.lang import Builder
+from kivy.clock import Clock, mainthread
+from kivy.core.window import Window
+from kivy.metrics import dp, sp
+from kivy.properties import (StringProperty, BooleanProperty, ListProperty, 
+                             ObjectProperty, NumericProperty, DictProperty)
+from kivy.uix.screenmanager import ScreenManager, SlideTransition
+from kivy.uix.image import AsyncImage
+from kivy.uix.behaviors import ButtonBehavior
+from kivy.core.clipboard import Clipboard
+from kivy.utils import platform
+from kivy.uix.widget import Widget
+from kivy.animation import Animation
+
+from kivymd.app import MDApp
+from kivymd.uix.screen import MDScreen
+from kivymd.uix.card import MDCard
+from kivymd.uix.button import MDButton, MDIconButton, MDFabButton, MDButtonText
+from kivymd.uix.label import MDLabel
+from kivymd.uix.textfield import MDTextField, MDTextFieldHintText
+from kivymd.uix.dialog import (MDDialog, MDDialogHeadlineText, 
+                               MDDialogSupportingText, MDDialogContentContainer, 
+                               MDDialogButtonContainer)
+from kivymd.uix.snackbar import MDSnackbar, MDSnackbarText
+from kivymd.uix.boxlayout import MDBoxLayout
+from kivymd.uix.selectioncontrol import MDSwitch
+from kivymd.uix.filemanager import MDFileManager
+from kivymd.uix.progressindicator import MDCircularProgressIndicator
+from kivymd.uix.chip import MDChip, MDChipText
+from kivymd.uix.behaviors import TouchBehavior
+
+import requests
+from PIL import Image as PILImage
+
+# Optional imports
+try:
+    import google.generativeai as genai
+    GEMINI_AVAILABLE = True
+except ImportError:
+    GEMINI_AVAILABLE = False
+
+try:
+    import img2pdf
+    IMG2PDF_AVAILABLE = True
+except ImportError:
+    IMG2PDF_AVAILABLE = False
+
+try:
+    from plyer import vibrator
+    PLYER_AVAILABLE = True
+except ImportError:
+    PLYER_AVAILABLE = False
+
+if platform == 'android':
+    try:
+        from android.permissions import request_permissions, Permission
+        from android import mActivity
+        from jnius import autoclass
+        ANDROID_AVAILABLE = True
+    except:
+        ANDROID_AVAILABLE = False
+else:
+    ANDROID_AVAILABLE = False
+
+# ==================== KV LANGUAGE ====================
+KV = '''
+<ColorSquare>:
+    size_hint: None, None
+    size: dp(70), dp(70)
+    canvas.before:
+        Color:
+            rgba: self.color_value if self.color_value else (1, 1, 1, 1)
+        RoundedRectangle:
+            pos: self.pos
+            size: self.size
+            radius: [dp(12)]
+
+<MainScreen>:
+    name: 'main'
+    MDBoxLayout:
+        orientation: 'vertical'
+        md_bg_color: app.bg_color
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(56)
+            md_bg_color: app.primary_color
+            padding: [dp(8), dp(4)]
+            spacing: dp(8)
+            
+            MDIconButton:
+                icon: 'cog'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: app.open_settings_screen()
+            
+            MDLabel:
+                text: 'Velmart PRO Decorator'
+                font_style: 'Title'
+                role: 'large'
+                theme_text_color: 'Custom'
+                text_color: 1, 1, 1, 1
+            
+            MDIconButton:
+                icon: 'plus'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: app.add_new_section()
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(60)
+            padding: [dp(12), dp(6)]
+            md_bg_color: app.bg_color
+            
+            MDTextField:
+                id: search_field
+                mode: 'outlined'
+                on_text: root.filter_sections(self.text)
+                
+                MDTextFieldHintText:
+                    text: 'Поиск по разделам...'
+        
+        MDScrollView:
+            id: scroll_view
+            do_scroll_x: False
+            
+            MDBoxLayout:
+                id: sections_container
+                orientation: 'vertical'
+                spacing: dp(16)
+                padding: [dp(16), dp(8), dp(16), dp(100)]
+                size_hint_y: None
+                height: self.minimum_height
+                adaptive_height: True
+    
+    MDFabButton:
+        icon: 'robot'
+        style: 'standard'
+        pos_hint: {'right': 0.95, 'y': 0.02}
+        md_bg_color: app.accent_color
+        theme_icon_color: 'Custom'
+        icon_color: 0, 0, 0, 1
+        on_release: app.open_chat_screen()
+
+<EditorScreen>:
+    name: 'editor'
+    MDBoxLayout:
+        orientation: 'vertical'
+        md_bg_color: app.bg_color
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(56)
+            md_bg_color: app.primary_color
+            padding: [dp(8), dp(4)]
+            spacing: dp(8)
+            
+            MDIconButton:
+                icon: 'arrow-left'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: app.go_back()
+            
+            MDLabel:
+                text: 'Редактор раздела'
+                font_style: 'Title'
+                role: 'large'
+                theme_text_color: 'Custom'
+                text_color: 1, 1, 1, 1
+            
+            MDIconButton:
+                icon: 'content-save'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: root.save_section()
+        
+        MDScrollView:
+            do_scroll_x: False
+            
+            MDBoxLayout:
+                orientation: 'vertical'
+                spacing: dp(16)
+                padding: dp(16)
+                size_hint_y: None
+                height: self.minimum_height
+                adaptive_height: True
+                
+                MDTextField:
+                    id: title_field
+                    mode: 'outlined'
+                    MDTextFieldHintText:
+                        text: 'Заголовок раздела'
+                
+                MDTextField:
+                    id: tags_field
+                    mode: 'outlined'
+                    MDTextFieldHintText:
+                        text: 'Теги (через запятую)'
+                
+                MDTextField:
+                    id: text_field
+                    mode: 'outlined'
+                    multiline: True
+                    MDTextFieldHintText:
+                        text: 'Текст раздела'
+                
+                MDButton:
+                    style: 'filled'
+                    size_hint_x: 1
+                    md_bg_color: app.accent_color
+                    on_release: root.add_image()
+                    MDButtonText:
+                        text: 'Добавить изображение'
+                        theme_text_color: 'Custom'
+                        text_color: 0, 0, 0, 1
+                
+                MDBoxLayout:
+                    id: images_preview
+                    orientation: 'horizontal'
+                    spacing: dp(8)
+                    size_hint_y: None
+                    height: dp(100) if self.children else dp(0)
+                
+                MDLabel:
+                    text: 'Предпросмотр:'
+                    font_style: 'Title'
+                    role: 'medium'
+                    size_hint_y: None
+                    height: dp(30)
+                
+                MDCard:
+                    orientation: 'vertical'
+                    size_hint_y: None
+                    height: self.minimum_height
+                    padding: dp(16)
+                    radius: [dp(24)]
+                    md_bg_color: app.card_bg_color
+                    
+                    MDLabel:
+                        id: preview_title
+                        text: ''
+                        font_style: 'Headline'
+                        role: 'small'
+                        theme_text_color: 'Custom'
+                        text_color: app.primary_color
+                        size_hint_y: None
+                        height: self.texture_size[1] + dp(10)
+                    
+                    MDLabel:
+                        id: preview_text
+                        text: ''
+                        markup: True
+                        size_hint_y: None
+                        height: self.texture_size[1] + dp(10)
+
+<SettingsScreen>:
+    name: 'settings'
+    MDBoxLayout:
+        orientation: 'vertical'
+        md_bg_color: app.bg_color
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(56)
+            md_bg_color: app.primary_color
+            padding: [dp(8), dp(4)]
+            spacing: dp(8)
+            
+            MDIconButton:
+                icon: 'arrow-left'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: app.go_back()
+            
+            MDLabel:
+                text: 'Настройки'
+                font_style: 'Title'
+                role: 'large'
+                theme_text_color: 'Custom'
+                text_color: 1, 1, 1, 1
+        
+        MDScrollView:
+            do_scroll_x: False
+            
+            MDBoxLayout:
+                orientation: 'vertical'
+                spacing: dp(16)
+                padding: dp(16)
+                size_hint_y: None
+                height: self.minimum_height
+                adaptive_height: True
+                
+                MDCard:
+                    orientation: 'vertical'
+                    padding: dp(16)
+                    spacing: dp(12)
+                    radius: [dp(24)]
+                    elevation: 2
+                    size_hint_y: None
+                    height: self.minimum_height
+                    md_bg_color: app.card_bg_color
+                    
+                    MDLabel:
+                        text: 'API Gemini'
+                        font_style: 'Title'
+                        role: 'medium'
+                        size_hint_y: None
+                        height: dp(30)
+                    
+                    MDTextField:
+                        id: api_key_field
+                        mode: 'outlined'
+                        password: True
+                        text: app.settings.get('api_key', '')
+                        on_text: app.update_api_key(self.text)
+                        MDTextFieldHintText:
+                            text: 'Введите API ключ Gemini'
+                
+                MDCard:
+                    orientation: 'vertical'
+                    padding: dp(16)
+                    spacing: dp(8)
+                    radius: [dp(24)]
+                    elevation: 2
+                    size_hint_y: None
+                    height: self.minimum_height
+                    md_bg_color: app.card_bg_color
+                    
+                    MDLabel:
+                        text: 'Настройки приложения'
+                        font_style: 'Title'
+                        role: 'medium'
+                        size_hint_y: None
+                        height: dp(30)
+                    
+                    MDBoxLayout:
+                        orientation: 'horizontal'
+                        size_hint_y: None
+                        height: dp(48)
+                        MDLabel:
+                            text: 'Тёмная тема'
+                        MDSwitch:
+                            id: dark_theme_switch
+                            active: app.settings.get('dark_theme', False)
+                            on_active: app.toggle_dark_theme(self.active)
+                    
+                    MDBoxLayout:
+                        orientation: 'horizontal'
+                        size_hint_y: None
+                        height: dp(48)
+                        MDLabel:
+                            text: 'Включить ИИ'
+                        MDSwitch:
+                            id: ai_switch
+                            active: app.settings.get('enable_ai', True)
+                            on_active: app.toggle_ai(self.active)
+                    
+                    MDBoxLayout:
+                        orientation: 'horizontal'
+                        size_hint_y: None
+                        height: dp(48)
+                        MDLabel:
+                            text: 'Автосохранение'
+                        MDSwitch:
+                            id: autosave_switch
+                            active: app.settings.get('autosave', True)
+                            on_active: app.toggle_autosave(self.active)
+                
+                MDButton:
+                    style: 'filled'
+                    size_hint_x: 1
+                    md_bg_color: app.accent_color
+                    on_release: app.export_all_pdf()
+                    MDButtonText:
+                        text: 'Экспорт брендбука в PDF'
+                        theme_text_color: 'Custom'
+                        text_color: 0, 0, 0, 1
+                
+                MDButton:
+                    style: 'outlined'
+                    size_hint_x: 1
+                    on_release: app.clear_all_data()
+                    MDButtonText:
+                        text: 'Очистить все данные'
+                        theme_text_color: 'Custom'
+                        text_color: app.primary_color
+
+<ChatScreen>:
+    name: 'chat'
+    MDBoxLayout:
+        orientation: 'vertical'
+        md_bg_color: app.bg_color
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(56)
+            md_bg_color: app.primary_color
+            padding: [dp(8), dp(4)]
+            spacing: dp(8)
+            
+            MDIconButton:
+                icon: 'arrow-left'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: app.go_back()
+            
+            MDLabel:
+                text: 'ИИ Ассистент Velmart'
+                font_style: 'Title'
+                role: 'large'
+                theme_text_color: 'Custom'
+                text_color: 1, 1, 1, 1
+            
+            MDIconButton:
+                icon: 'delete-outline'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: root.clear_chat()
+        
+        MDScrollView:
+            id: chat_scroll
+            do_scroll_x: False
+            
+            MDBoxLayout:
+                id: chat_container
+                orientation: 'vertical'
+                spacing: dp(12)
+                padding: dp(16)
+                size_hint_y: None
+                height: self.minimum_height
+                adaptive_height: True
+        
+        MDBoxLayout:
+            id: typing_indicator
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(0)
+            padding: [dp(16), dp(8)]
+            opacity: 0
+            
+            MDCircularProgressIndicator:
+                size_hint: None, None
+                size: dp(20), dp(20)
+            
+            MDLabel:
+                text: '  ИИ печатает...'
+                font_style: 'Label'
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(70)
+            padding: [dp(12), dp(8)]
+            spacing: dp(8)
+            md_bg_color: app.card_bg_color
+            
+            MDTextField:
+                id: chat_input
+                mode: 'outlined'
+                size_hint_x: 0.85
+                multiline: False
+                on_text_validate: root.send_message()
+                MDTextFieldHintText:
+                    text: 'Сообщение...'
+            
+            MDFabButton:
+                icon: 'send'
+                style: 'small'
+                md_bg_color: app.accent_color
+                theme_icon_color: 'Custom'
+                icon_color: 0, 0, 0, 1
+                on_release: root.send_message()
+
+<ColorPaletteScreen>:
+    name: 'colors'
+    MDBoxLayout:
+        orientation: 'vertical'
+        md_bg_color: app.bg_color
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(56)
+            md_bg_color: app.primary_color
+            padding: [dp(8), dp(4)]
+            spacing: dp(8)
+            
+            MDIconButton:
+                icon: 'arrow-left'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: app.go_back()
+            
+            MDLabel:
+                text: 'Цветовая палитра'
+                font_style: 'Title'
+                role: 'large'
+                theme_text_color: 'Custom'
+                text_color: 1, 1, 1, 1
+            
+            MDIconButton:
+                icon: 'plus'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: root.add_color()
+        
+        MDScrollView:
+            do_scroll_x: False
+            
+            MDGridLayout:
+                id: colors_grid
+                cols: 4
+                spacing: dp(12)
+                padding: dp(16)
+                size_hint_y: None
+                height: self.minimum_height
+                adaptive_height: True
+
+<FontsScreen>:
+    name: 'fonts'
+    MDBoxLayout:
+        orientation: 'vertical'
+        md_bg_color: app.bg_color
+        
+        MDBoxLayout:
+            orientation: 'horizontal'
+            size_hint_y: None
+            height: dp(56)
+            md_bg_color: app.primary_color
+            padding: [dp(8), dp(4)]
+            spacing: dp(8)
+            
+            MDIconButton:
+                icon: 'arrow-left'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: app.go_back()
+            
+            MDLabel:
+                text: 'Шрифты'
+                font_style: 'Title'
+                role: 'large'
+                theme_text_color: 'Custom'
+                text_color: 1, 1, 1, 1
+            
+            MDIconButton:
+                icon: 'plus'
+                theme_icon_color: 'Custom'
+                icon_color: 1, 1, 1, 1
+                on_release: root.add_font()
+        
+        MDScrollView:
+            do_scroll_x: False
+            
+            MDBoxLayout:
+                id: fonts_container
+                orientation: 'vertical'
+                spacing: dp(12)
+                padding: dp(16)
+                size_hint_y: None
+                height: self.minimum_height
+                adaptive_height: True
+'''
+
+# ==================== CUSTOM WIDGETS ====================
+class ColorSquare(ButtonBehavior, TouchBehavior, Widget):
+    color_value = ListProperty([1, 1, 1, 1])
+    hex_code = StringProperty('#FFFFFF')
+    
+    def __init__(self, hex_code='#FFFFFF', **kwargs):
+        super().__init__(**kwargs)
+        self.hex_code = hex_code
+        self.color_value = self.hex_to_rgba(hex_code)
+        self.long_touch_time = 0.5
+    
+    def hex_to_rgba(self, hex_code):
+        hex_code = hex_code.lstrip('#')
+        if len(hex_code) == 6:
+            r = int(hex_code[0:2], 16) / 255
+            g = int(hex_code[2:4], 16) / 255
+            b = int(hex_code[4:6], 16) / 255
+            return [r, g, b, 1]
+        return [1, 1, 1, 1]
+    
+    def on_long_touch(self, touch, *args):
+        self.copy_color()
+    
+    def on_release(self):
+        self.copy_color()
+    
+    def copy_color(self):
+        app = MDApp.get_running_app()
+        r, g, b = [int(c * 255) for c in self.color_value[:3]]
+        text = f"{self.hex_code} | RGB({r}, {g}, {b})"
+        Clipboard.copy(text)
+        
+        if PLYER_AVAILABLE:
+            try:
+                vibrator.vibrate(0.1)
+            except:
+                pass
+        
+        app.show_snackbar(f"Скопировано: {text}")
+
+
+# ==================== SCREENS ====================
+class MainScreen(MDScreen):
+    def on_enter(self):
+        Clock.schedule_once(self.load_sections, 0.1)
+    
+    def load_sections(self, *args):
+        app = MDApp.get_running_app()
+        container = self.ids.sections_container
+        container.clear_widgets()
+        
+        self.all_sections = app.brandbook.get('sections', [])
+        self.display_sections(self.all_sections)
+        self.add_system_sections()
+    
+    def display_sections(self, sections):
+        app = MDApp.get_running_app()
+        container = self.ids.sections_container
+        
+        for widget in list(container.children):
+            if hasattr(widget, 'section_id'):
+                container.remove_widget(widget)
+        
+        for section in sections:
+            card = self.create_section_card(section)
+            container.add_widget(card, index=len(container.children))
+    
+    def create_section_card(self, section):
+        app = MDApp.get_running_app()
+        
+        card = MDCard(
+            orientation='vertical',
+            size_hint_y=None,
+            padding=dp(16),
+            spacing=dp(12),
+            radius=[dp(24)],
+            elevation=2,
+            md_bg_color=app.card_bg_color
+        )
+        card.section_id = section.get('id', '')
+        card.bind(minimum_height=card.setter('height'))
+        
+        # Header
+        header = MDBoxLayout(
+            orientation='horizontal',
+            size_hint_y=None,
+            height=dp(48),
+            spacing=dp(8)
+        )
+        
+        title = MDLabel(
+            text=section.get('title', 'Без названия'),
+            font_style='Headline',
+            role='small',
+            theme_text_color='Custom',
+            text_color=app.primary_color
+        )
+        header.add_widget(title)
+        
+        edit_btn = MDButton(
+            style='filled',
+            md_bg_color=app.accent_color,
+            on_release=lambda x, s=section: app.edit_section(s)
+        )
+        edit_btn.add_widget(MDButtonText(
+            text='Ред.',
+            theme_text_color='Custom',
+            text_color=[0, 0, 0, 1]
+        ))
+        header.add_widget(edit_btn)
+        card.add_widget(header)
+        
+        # Images
+        images = section.get('images', [])
+        if images:
+            img_box = MDBoxLayout(
+                orientation='horizontal',
+                size_hint_y=None,
+                height=dp(120),
+                spacing=dp(8)
+            )
+            for img_path in images[:3]:
+                img = AsyncImage(
+                    source=app.get_image_path(img_path),
+                    size_hint=(None, None),
+                    size=(dp(110), dp(110)),
+                    allow_stretch=True,
+                    keep_ratio=True
+                )
+                img_box.add_widget(img)
+            card.add_widget(img_box)
+        
+        # Text
+        text = section.get('text', '')
+        if text:
+            text_label = MDLabel(
+                text=text,
+                markup=True,
+                size_hint_y=None,
+                theme_text_color='Custom',
+                text_color=app.text_color
+            )
+            text_label.bind(texture_size=lambda l, s: setattr(l, 'height', s[1] + dp(10)))
+            text_label.bind(on_ref_press=app.on_ref_press)
+            card.add_widget(text_label)
+        
+        # Tags
+        tags = section.get('tags', [])
+        if tags:
+            tags_box = MDBoxLayout(
+                orientation='horizontal',
+                size_hint_y=None,
+                height=dp(36),
+                spacing=dp(4)
+            )
+            for tag in tags[:4]:
+                chip = MDChip(type='suggestion')
+                chip.add_widget(MDChipText(text=tag))
+                tags_box.add_widget(chip)
+            card.add_widget(tags_box)
+        
+        # Actions
+        actions = MDBoxLayout(
+            orientation='horizontal',
+            size_hint_y=None,
+            height=dp(48),
+            spacing=dp(4)
+        )
+        
+        share_btn = MDIconButton(
+            icon='share-variant',
+            on_release=lambda x, s=section: app.share_section(s)
+        )
+        actions.add_widget(share_btn)
+        
+        export_btn = MDIconButton(
+            icon='file-pdf-box',
+            on_release=lambda x, s=section: app.export_section_pdf(s)
+        )
+        actions.add_widget(export_btn)
+        
+        delete_btn = MDIconButton(
+            icon='delete',
+            theme_text_color='Custom',
+            icon_color=app.primary_color,
+            on_release=lambda x, s=section: app.delete_section(s)
+        )
+        actions.add_widget(delete_btn)
+        
+        actions.add_widget(Widget())
+        card.add_widget(actions)
+        
+        return card
+    
+    def add_system_sections(self):
+        app = MDApp.get_running_app()
+        container = self.ids.sections_container
+        
+        # Palette card
+        palette_card = MDCard(
+            orientation='vertical',
+            size_hint_y=None,
+            padding=dp(16),
+            spacing=dp(12),
+            radius=[dp(24)],
+            elevation=2,
+            md_bg_color=app.card_bg_color
+        )
+        palette_card.bind(minimum_height=palette_card.setter('height'))
+        
+        title = MDLabel(
+            text='🎨 Цветовая палитра',
+            font_style='Headline',
+            role='small',
+            theme_text_color='Custom',
+            text_color=app.primary_color,
+            size_hint_y=None,
+            height=dp(30)
+        )
+        palette_card.add_widget(title)
+        
+        btn = MDButton(
+            style='filled',
+            size_hint_x=1,
+            md_bg_color=app.accent_color,
+            on_release=lambda x: app.open_colors_screen()
+        )
+        btn.add_widget(MDButtonText(
+            text='Открыть палитру',
+            theme_text_color='Custom',
+            text_color=[0, 0, 0, 1]
+        ))
+        palette_card.add_widget(btn)
+        container.add_widget(palette_card)
+        
+        # Fonts card
+        fonts_card = MDCard(
+            orientation='vertical',
+            size_hint_y=None,
+            padding=dp(16),
+            spacing=dp(12),
+            radius=[dp(24)],
+            elevation=2,
+            md_bg_color=app.card_bg_color
+        )
+        fonts_card.bind(minimum_height=fonts_card.setter('height'))
+        
+        title2 = MDLabel(
+            text='🔤 Шрифты',
+            font_style='Headline',
+            role='small',
+            theme_text_color='Custom',
+            text_color=app.primary_color,
+            size_hint_y=None,
+            height=dp(30)
+        )
+        fonts_card.add_widget(title2)
+        
+        btn2 = MDButton(
+            style='filled',
+            size_hint_x=1,
+            md_bg_color=app.accent_color,
+            on_release=lambda x: app.open_fonts_screen()
+        )
+        btn2.add_widget(MDButtonText(
+            text='Открыть шрифты',
+            theme_text_color='Custom',
+            text_color=[0, 0, 0, 1]
+        ))
+        fonts_card.add_widget(btn2)
+        container.add_widget(fonts_card)
+    
+    def filter_sections(self, query):
+        query = query.lower().strip()
+        container = self.ids.sections_container
+        container.clear_widgets()
+        
+        if not query:
+            self.display_sections(self.all_sections)
+        else:
+            filtered = []
+            for section in self.all_sections:
+                title = section.get('title', '').lower()
+                text = section.get('text', '').lower()
+                tags = ' '.join(section.get('tags', [])).lower()
+                if query in title or query in text or query in tags:
+                    filtered.append(section)
+            self.display_sections(filtered)
+        
+        self.add_system_sections()
+
+
+class EditorScreen(MDScreen):
+    current_section = DictProperty({})
+    images = ListProperty([])
+    
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.file_manager = None
+    
+    def on_enter(self):
+        if self.current_section:
+            self.ids.title_field.text = self.current_section.get('title', '')
+            self.ids.tags_field.text = ', '.join(self.current_section.get('tags', []))
+            self.ids.text_field.text = self.current_section.get('text', '')
+            self.images = list(self.current_section.get('images', []))
+        else:
+            self.ids.title_field.text = ''
+            self.ids.tags_field.text = ''
+            self.ids.text_field.text = ''
+            self.images = []
+        
+        self.update_preview()
+        self.update_images_preview()
+        
+        self.ids.title_field.bind(text=lambda *a: self.update_preview())
+        self.ids.text_field.bind(text=lambda *a: self.update_preview())
+    
+    def update_preview(self, *args):
+        self.ids.preview_title.text = self.ids.title_field.text
+        self.ids.preview_text.text = self.ids.text_field.text
+    
+    def update_images_preview(self):
+        container = self.ids.images_preview
+        container.clear_widgets()
+        
+        app = MDApp.get_running_app()
+        for img_path in self.images[:4]:
+            img = AsyncImage(
+                source=app.get_image_path(img_path),
+                size_hint=(None, None),
+                size=(dp(90), dp(90)),
+                allow_stretch=True,
+                keep_ratio=True
+            )
+            container.add_widget(img)
+    
+    def add_image(self):
+        self.show_image_dialog()
+    
+    def show_image_dialog(self):
+        app = MDApp.get_running_app()
+        
+        content = MDBoxLayout(
+            orientation='vertical',
+            spacing=dp(16),
+            padding=dp(16),
+            size_hint_y=None,
+            height=dp(180)
+        )
+        
+        self.url_field = MDTextField(mode='outlined')
+        hint = MDTextFieldHintText(text='URL изображения')
+        self.url_field.add_widget(hint)
+        content.add_widget(self.url_field)
+        
+        file_btn = MDButton(
+            style='filled',
+            size_hint_x=1,
+            md_bg_color=app.accent_color
+        )
+        file_btn.add_widget(MDButtonText(
+            text='Выбрать файл',
+            theme_text_color='Custom',
+            text_color=[0, 0, 0, 1]
+        ))
+        file_btn.bind(on_release=lambda x: self.open_file_manager())
+        content.add_widget(file_btn)
+        
+        self.image_dialog = MDDialog(
+            MDDialogHeadlineText(text='Добавить изображение'),
+            MDDialogContentContainer(content),
+            MDDialogButtonContainer(
+                MDButton(
+                    MDButtonText(text='Отмена'),
+                    style='text',
+                    on_release=lambda x: self.image_dialog.dismiss()
+                ),
+                MDButton(
+                    MDButtonText(text='Добавить URL'),
+                    style='text',
+                    on_release=lambda x: self.add_url_image()
+                ),
+            )
+        )
+        self.image_dialog.open()
+    
+    def add_url_image(self):
+        url = self.url_field.text.strip()
+        if url:
+            self.images.append(url)
+            self.download_and_cache_image(url)
+            self.update_images_preview()
+        self.image_dialog.dismiss()
+    
+    def download_and_cache_image(self, url):
+        app = MDApp.get_running_app()
+        
+        def download():
+            try:
+                response = requests.get(url, timeout=10)
+                if response.status_code == 200:
+                    filename = hashlib.md5(url.encode()).hexdigest() + '.png'
+                    filepath = os.path.join(app.images_dir, filename)
+                    with open(filepath, 'wb') as f:
+                        f.write(response.content)
+            except Exception as e:
+                print(f"Download error: {e}")
+        
+        threading.Thread(target=download, daemon=True).start()
+    
+    def open_file_manager(self):
+        if hasattr(self, 'image_dialog'):
+            self.image_dialog.dismiss()
+        
+        if not self.file_manager:
+            self.file_manager = MDFileManager(
+                exit_manager=self.exit_manager,
+                select_path=self.select_path,
+                ext=['.png', '.jpg', '.jpeg', '.gif', '.webp']
+            )
+        
+        start_path = '/storage/emulated/0' if platform == 'android' else os.path.expanduser('~')
+        self.file_manager.show(start_path)
+    
+    def select_path(self, path):
+        app = MDApp.get_running_app()
+        filename = os.path.basename(path)
+        new_path = os.path.join(app.images_dir, filename)
+        
+        try:
+            import shutil
+            shutil.copy(path, new_path)
+            self.images.append(filename)
+            self.update_images_preview()
+        except Exception as e:
+            app.show_snackbar(f"Ошибка: {e}")
+        
+        self.exit_manager()
+    
+    def exit_manager(self, *args):
+        if self.file_manager:
+            self.file_manager.close()
+    
+    def save_section(self):
+        app = MDApp.get_running_app()
+        
+        title = self.ids.title_field.text.strip()
+        tags = [t.strip() for t in self.ids.tags_field.text.split(',') if t.strip()]
+        text = self.ids.text_field.text.strip()
+        
+        if not title:
+            app.show_snackbar('Введите заголовок')
+            return
+        
+        if self.current_section and 'id' in self.current_section:
+            section_id = self.current_section['id']
+            for i, s in enumerate(app.brandbook['sections']):
+                if s.get('id') == section_id:
+                    app.brandbook['sections'][i] = {
+                        'id': section_id,
+                        'title': title,
+                        'tags': tags,
+                        'text': text,
+                        'images': list(self.images),
+                        'updated': datetime.now().isoformat()
+                    }
+                    break
+        else:
+            new_section = {
+                'id': f"section_{int(time.time())}",
+                'title': title,
+                'tags': tags,
+                'text': text,
+                'images': list(self.images),
+                'created': datetime.now().isoformat()
+            }
+            app.brandbook['sections'].append(new_section)
+        
+        app.save_data()
+        app.show_snackbar('Сохранено')
+        app.go_back()
+
+
+class SettingsScreen(MDScreen):
+    pass
+
+
+class ChatScreen(MDScreen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.chat_history = []
+        self.gemini_model = None
+        self.chat_session = None
+    
+    def on_enter(self):
+        self.load_chat_history()
+        self.display_messages()
+        self.init_gemini()
+    
+    def load_chat_history(self):
+        app = MDApp.get_running_app()
+        try:
+            if os.path.exists(app.chat_history_file):
+                with open(app.chat_history_file, 'r', encoding='utf-8') as f:
+                    self.chat_history = json.load(f)
+        except:
+            self.chat_history = []
+    
+    def save_chat_history(self):
+        app = MDApp.get_running_app()
+        try:
+            with open(app.chat_history_file, 'w', encoding='utf-8') as f:
+                json.dump(self.chat_history, f, ensure_ascii=False, indent=2)
+        except:
+            pass
+    
+    def init_gemini(self):
+        if not GEMINI_AVAILABLE:
+            return
+        
+        app = MDApp.get_running_app()
+        api_key = app.settings.get('api_key', '')
+        
+        if not api_key:
+            return
+        
+        try:
+            genai.configure(api_key=api_key)
+            
+            brandbook_json = json.dumps(app.brandbook, ensure_ascii=False, indent=2)
+            system_prompt = f"""Ты — ИИ-ассистент брендбука Velmart.
+Отвечай ТОЛЬКО на основе содержимого брендбука. Никогда не придумывай. 
+Если информации нет, честно скажи об этом.
+БРЕНДБУК VELMART: {brandbook_json}
+Используй [ref=section_id]текст[/ref] для ссылок на разделы."""
+            
+            self.gemini_model = genai.GenerativeModel(
+                'gemini-1.5-flash',
+                system_instruction=system_prompt
+            )
+            self.chat_session = self.gemini_model.start_chat(history=[])
+        except Exception as e:
+            print(f"Gemini init error: {e}")
+    
+    def display_messages(self):
+        container = self.ids.chat_container
+        container.clear_widgets()
+        
+        app = MDApp.get_running_app()
+        
+        for msg in self.chat_history:
+            is_user = msg.get('role') == 'user'
+            
+            bubble = MDCard(
+                orientation='vertical',
+                size_hint=(0.8, None),
+                padding=dp(12),
+                radius=[dp(16)],
+                elevation=1,
+                md_bg_color=app.accent_color if is_user else app.card_bg_color
+            )
+            bubble.bind(minimum_height=bubble.setter('height'))
+            
+            text_label = MDLabel(
+                text=msg.get('text', ''),
+                markup=True,
+                size_hint_y=None,
+                theme_text_color='Custom',
+                text_color=[0, 0, 0, 1] if is_user else app.text_color
+            )
+            text_label.bind(texture_size=lambda l, s: setattr(l, 'height', s[1] + dp(10)))
+            text_label.bind(on_ref_press=app.on_ref_press)
+            bubble.add_widget(text_label)
+            
+            wrapper = MDBoxLayout(
+                orientation='horizontal',
+                size_hint_y=None,
+                padding=[0 if is_user else dp(8), dp(4), dp(8) if is_user else 0, dp(4)]
+            )
+            wrapper.bind(minimum_height=wrapper.setter('height'))
+            
+            if is_user:
+                wrapper.add_widget(Widget())
+            wrapper.add_widget(bubble)
+            if not is_user:
+                wrapper.add_widget(Widget())
+            
+            container.add_widget(wrapper)
+        
+        Clock.schedule_once(lambda dt: setattr(self.ids.chat_scroll, 'scroll_y', 0), 0.1)
+    
+    def send_message(self):
+        text = self.ids.chat_input.text.strip()
+        if not text:
+            return
+        
+        self.ids.chat_input.text = ''
+        
+        self.chat_history.append({
+            'role': 'user',
+            'text': text,
+            'time': datetime.now().isoformat()
+        })
+        
+        self.display_messages()
+        self.save_chat_history()
+        
+        app = MDApp.get_running_app()
+        if not app.settings.get('enable_ai', True):
+            self.add_ai_response("ИИ отключён в настройках.")
+            return
+        
+        if not GEMINI_AVAILABLE:
+            self.add_ai_response("Модуль google-generativeai не установлен.")
+            return
+        
+        if not app.settings.get('api_key'):
+            self.add_ai_response("Введите API ключ в настройках.")
+            return
+        
+        self.show_typing(True)
+        threading.Thread(target=self.get_ai_response, args=(text,), daemon=True).start()
+    
+    def get_ai_response(self, user_message):
+        try:
+            if not self.chat_session:
+                self.init_gemini()
+            
+            if not self.chat_session:
+                self.add_ai_response_main("Не удалось подключиться к ИИ.")
+                return
+            
+            response = self.chat_session.send_message(user_message)
+            self.add_ai_response_main(response.text)
+        except Exception as e:
+            self.add_ai_response_main(f"Ошибка: {str(e)}")
+    
+    @mainthread
+    def add_ai_response_main(self, text):
+        self.show_typing(False)
+        self.add_ai_response(text)
+    
+    def add_ai_response(self, text):
+        self.chat_history.append({
+            'role': 'assistant',
+            'text': text,
+            'time': datetime.now().isoformat()
+        })
+        self.display_messages()
+        self.save_chat_history()
+    
+    def show_typing(self, show):
+        indicator = self.ids.typing_indicator
+        indicator.height = dp(40) if show else dp(0)
+        indicator.opacity = 1 if show else 0
+    
+    def clear_chat(self):
+        self.chat_history = []
+        self.display_messages()
+        self.save_chat_history()
+        
+        if self.gemini_model:
+            self.chat_session = self.gemini_model.start_chat(history=[])
+        
+        MDApp.get_running_app().show_snackbar("Чат очищен")
+
+
+class ColorPaletteScreen(MDScreen):
+    def on_enter(self):
+        self.load_colors()
+    
+    def load_colors(self):
+        app = MDApp.get_running_app()
+        grid = self.ids.colors_grid
+        grid.clear_widgets()
+        
+        colors = app.brandbook.get('colors', [])
+        for color_hex in colors:
+            square = ColorSquare(hex_code=color_hex)
+            grid.add_widget(square)
+    
+    def add_color(self):
+        # Implement color picker dialog
+        pass
+
+
+class FontsScreen(MDScreen):
+    def on_enter(self):
+        self.load_fonts()
+    
+    def load_fonts(self):
+        app = MDApp.get_running_app()
+        container = self.ids.fonts_container
+        container.clear_widgets()
+        
+        fonts = app.brandbook.get('fonts', [])
+        for font in fonts:
+            label = MDLabel(
+                text=font.get('name', 'Unknown'),
+                font_style='Title',
+                size_hint_y=None,
+                height=dp(50)
+            )
+            container.add_widget(label)
+    
+    def add_font(self):
+        # Implement font addition dialog
+        pass
+
+
+# ==================== MAIN APP ====================
+class VelmartPRODecoratorApp(MDApp):
+    primary_color = ListProperty([1, 0, 0, 1])
+    accent_color = ListProperty([1, 0.84, 0, 1])
+    bg_color = ListProperty([1, 1, 1, 1])
+    card_bg_color = ListProperty([1, 1, 1, 1])
+    text_color = ListProperty([0, 0, 0, 0.87])
+    
+    brandbook = DictProperty({})
+    settings = DictProperty({})
+    
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.title = 'Velmart PRO Decorator'
+        self.theme_cls.primary_palette = 'Red'
+        self.theme_cls.accent_palette = 'Yellow'
+        self.base_dir = os.path.dirname(os.path.abspath(__file__))
+        self.images_dir = os.path.join(self.base_dir, 'images')
+        self.exports_dir = os.path.join(self.base_dir, 'exports')
+        self.brandbook_file = os.path.join(self.base_dir, 'brandbook.json')
+        self.settings_file = os.path.join(self.base_dir, 'settings.json')
+        self.chat_history_file = os.path.join(self.base_dir, 'chat_history.json')
+        
+        os.makedirs(self.images_dir, exist_ok=True)
+        os.makedirs(self.exports_dir, exist_ok=True)
+    
+    def build(self):
+        Builder.load_string(KV)
+        
+        self.load_data()
+        self.apply_theme()
+        
+        self.sm = ScreenManager(transition=SlideTransition())
+        self.sm.add_widget(MainScreen(name='main'))
+        self.sm.add_widget(EditorScreen(name='editor'))
+        self.sm.add_widget(SettingsScreen(name='settings'))
+        self.sm.add_widget(ChatScreen(name='chat'))
+        self.sm.add_widget(ColorPaletteScreen(name='colors'))
+        self.sm.add_widget(FontsScreen(name='fonts'))
+        
+        Clock.schedule_interval(self.auto_save, 10)
+        
+        if platform == 'android':
+            self.request_permissions()
+        
+        return self.sm
+    
+    def request_permissions(self):
+        if ANDROID_AVAILABLE:
+            try:
+                request_permissions([
+                    Permission.CAMERA,
+                    Permission.READ_EXTERNAL_STORAGE,
+                    Permission.WRITE_EXTERNAL_STORAGE,
+                    Permission.INTERNET
+                ])
+            except:
+                pass
+    
+    def load_data(self):
+        try:
+            if os.path.exists(self.brandbook_file):
+                with open(self.brandbook_file, 'r', encoding='utf-8') as f:
+                    self.brandbook = json.load(f)
+            else:
+                self.brandbook = {
+                    'name': 'Velmart Brandbook',
+                    'version': '1.0',
+                    'sections': [],
+                    'colors': [],
+                    'fonts': []
+                }
+        except:
+            self.brandbook = {'sections': [], 'colors': [], 'fonts': []}
+        
+        try:
+            if os.path.exists(self.settings_file):
+                with open(self.settings_file, 'r', encoding='utf-8') as f:
+                    self.settings = json.load(f)
+            else:
+                self.settings = {
+                    'api_key': '',
+                    'dark_theme': False,
+                    'enable_ai': True,
+                    'autosave': True
+                }
+        except:
+            self.settings = {'api_key': '', 'dark_theme': False, 'enable_ai': True, 'autosave': True}
+    
+    def save_data(self):
+        try:
+            with open(self.brandbook_file, 'w', encoding='utf-8') as f:
+                json.dump(dict(self.brandbook), f, ensure_ascii=False, indent=2)
+            with open(self.settings_file, 'w', encoding='utf-8') as f:
+                json.dump(dict(self.settings), f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"Save error: {e}")
+    
+    def auto_save(self, dt):
+        if self.settings.get('autosave', True):
+            self.save_data()
+    
+    def apply_theme(self):
+        if self.settings.get('dark_theme', False):
+            self.theme_cls.theme_style = 'Dark'
+            self.bg_color = [0.07, 0.07, 0.07, 1]
+            self.card_bg_color = [0.15, 0.15, 0.15, 1]
+            self.text_color = [1, 1, 1, 0.87]
+        else:
+            self.theme_cls.theme_style = 'Light'
+            self.bg_color = [1, 1, 1, 1]
+            self.card_bg_color = [1, 1, 1, 1]
+            self.text_color = [0, 0, 0, 0.87]
+    
+    def toggle_dark_theme(self, active):
+        self.settings['dark_theme'] = active
+        self.apply_theme()
+        self.save_data()
+    
+    def toggle_ai(self, active):
+        self.settings['enable_ai'] = active
+        self.save_data()
+    
+    def toggle_autosave(self, active):
+        self.settings['autosave'] = active
+        self.save_data()
+    
+    def update_api_key(self, key):
+        self.settings['api_key'] = key
+        self.save_data()
+    
+    def get_image_path(self, img_path):
+        if not img_path:
+            return ''
+        if img_path.startswith('http'):
+            filename = hashlib.md5(img_path.encode()).hexdigest() + '.png'
+            cached = os.path.join(self.images_dir, filename)
+            return cached if os.path.exists(cached) else img_path
+        full = os.path.join(self.images_dir, img_path)
+        return full if os.path.exists(full) else img_path
+    
+    def show_snackbar(self, text):
+        snackbar = MDSnackbar(
+            MDSnackbarText(text=text),
+            y=dp(24),
+            pos_hint={'center_x': 0.5},
+            size_hint_x=0.9
+        )
+        snackbar.open()
+    
+    # Navigation methods
+    def open_settings_screen(self):
+        self.sm.transition.direction = 'left'
+        self.sm.current = 'settings'
+    
+    def open_chat_screen(self):
+        self.sm.transition.direction = 'left'
+        self.sm.current = 'chat'
+    
+    def open_colors_screen(self):
+        self.sm.transition.direction = 'left'
+        self.sm.current = 'colors'
+    
+    def open_fonts_screen(self):
+        self.sm.transition.direction = 'left'
+        self.sm.current = 'fonts'
+    
+    def go_back(self):
+        self.sm.transition.direction = 'right'
+        self.sm.current = 'main'
+    
+    def add_new_section(self):
+        editor = self.sm.get_screen('editor')
+        editor.current_section = {}
+        editor.images = []
+        self.sm.transition.direction = 'left'
+        self.sm.current = 'editor'
+    
+    def edit_section(self, section):
+        editor = self.sm.get_screen('editor')
+        editor.current_section = dict(section)
+        editor.images = list(section.get('images', []))
+        self.sm.transition.direction = 'left'
+        self.sm.current = 'editor'
+    
+    def delete_section(self, section):
+        section_id = section.get('id')
+        self.brandbook['sections'] = [s for s in self.brandbook['sections'] if s.get('id') != section_id]
+        self.save_data()
+        
+        main_screen = self.sm.get_screen('main')
+        main_screen.load_sections()
+        self.show_snackbar("Удалено")
+    
+    def on_ref_press(self, instance, ref):
+        main = self.sm.get_screen('main')
+        scroll = main.ids.scroll_view
+        container = main.ids.sections_container
+        
+        for child in container.children:
+            if hasattr(child, 'section_id') and child.section_id == ref:
+                scroll.scroll_to(child, padding=dp(20), animate=True)
+                anim = Animation(elevation=6, duration=0.2) + Animation(elevation=2, duration=0.2)
+                anim.start(child)
+                break
+        
+        self.sm.current = 'main'
+    
+    def share_section(self, section):
+        text = f"📌 {section.get('title', '')}\n\n{section.get('text', '')}\n\n🏷️ {', '.join(section.get('tags', []))}"
+        
+        if platform == 'android' and ANDROID_AVAILABLE:
+            try:
+                Intent = autoclass('android.content.Intent')
+                String = autoclass('java.lang.String')
+                intent = Intent()
+                intent.setAction(Intent.ACTION_SEND)
+                intent.putExtra(Intent.EXTRA_TEXT, String(text))
+                intent.setType('text/plain')
+                mActivity.startActivity(Intent.createChooser(intent, String('Поделиться')))
+            except:
+                Clipboard.copy(text)
+                self.show_snackbar("Скопировано")
+        else:
+            Clipboard.copy(text)
+            self.show_snackbar("Скопировано")
+    
+    def export_section_pdf(self, section):
+        if not IMG2PDF_AVAILABLE:
+            self.show_snackbar("img2pdf не установлен")
+            return
+        
+        try:
+            filename = f"section_{section.get('id', 'x')}.pdf"
+            filepath = os.path.join(self.exports_dir, filename)
+            
+            images = []
+            for img_path in section.get('images', []):
+                full = self.get_image_path(img_path)
+                if os.path.exists(full):
+                    images.append(full)
+            
+            if images:
+                with open(filepath, 'wb') as f:
+                    f.write(img2pdf.convert(images))
+                self.show_snackbar(f"PDF: {filename}")
+            else:
+                self.show_snackbar("Нет изображений")
+        except Exception as e:
+            self.show_snackbar(f"Ошибка: {e}")
+    
+    def export_all_pdf(self):
+        if not IMG2PDF_AVAILABLE:
+            self.show_snackbar("img2pdf не установлен")
+            return
+        
+        try:
+            filename = f"velmart_{int(time.time())}.pdf"
+            filepath = os.path.join(self.exports_dir, filename)
+            
+            all_images = []
+            for section in self.brandbook.get('sections', []):
+                for img_path in section.get('images', []):
+                    full = self.get_image_path(img_path)
+                    if os.path.exists(full):
+                        all_images.append(full)
+            
+            if all_images:
+                with open(filepath, 'wb') as f:
+                    f.write(img2pdf.convert(all_images))
+                self.show_snackbar(f"PDF: {filename}")
+            else:
+                self.show_snackbar("Нет изображений")
+        except Exception as e:
+            self.show_snackbar(f"Ошибка: {e}")
+    
+    def clear_all_data(self):
+        dialog = MDDialog(
+            MDDialogHeadlineText(text='Очистить все данные?'),
+            MDDialogSupportingText(text='Это действие нельзя отменить.'),
+            MDDialogButtonContainer(
+                MDButton(
+                    MDButtonText(text='Отмена'),
+                    style='text',
+                    on_release=lambda x: dialog.dismiss()
+                ),
+                MDButton(
+                    MDButtonText(text='Очистить'),
+                    style='text',
+                    on_release=lambda x: self.do_clear_data(dialog)
+                ),
+            )
+        )
+        dialog.open()
+    
+    def do_clear_data(self, dialog):
+        dialog.dismiss()
+        self.brandbook = {'sections': [], 'colors': [], 'fonts': []}
+        self.settings = {'api_key': '', 'dark_theme': False, 'enable_ai': True, 'autosave': True}
+        
+        try:
+            if os.path.exists(self.chat_history_file):
+                os.remove(self.chat_history_file)
+        except:
+            pass
+        
+        self.save_data()
+        self.apply_theme()
+        self.sm.get_screen('main').load_sections()
+        self.show_snackbar("Данные очищены")
+
+
+# ==================== RUN APP ====================
+if __name__ == '__main__':
+    VelmartPRODecoratorApp().run()
